@@ -1,4 +1,4 @@
-# GoodViews API — Backend
+# View&Me API — Backend
 
 Flask-based REST API that proxies TMDB and manages reviews via Supabase.
 
@@ -76,7 +76,7 @@ The website has a public page per film (`/film/603-the-matrix`). Two public endp
   the 1–5 star spread), never who rated it. The average and spread appear only once at least
   3 members have rated the film (`COMMUNITY_MIN_RATINGS` in `app/services/community.py`).
 - `GET /api/sitemap/films.xml` — every film with at least that many ratings, as page URLs built from
-  `PUBLIC_SITE_URL` (env, default `https://goodviews.online`; change it with the domain). The
+  `PUBLIC_SITE_URL` (env, default `https://viewandme.com`; change it with the domain). The
   website's `robots.txt` points search engines here.
 
 Page URL slugs come from `app/utils/slug.py`, which mirrors the client's `src/utils/filmUrl.ts`;

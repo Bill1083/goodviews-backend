@@ -24,8 +24,8 @@ def create_app() -> Flask:
 
     # CORS — only allow configured origins. allow_headers must be listed
     # explicitly (rather than relying on flask-cors' default) since prod
-    # serves the API from a separate subdomain (api.goodviews.online) from
-    # the frontend (goodviews.online) — a genuinely cross-origin request,
+    # serves the API from a separate subdomain (api.viewandme.com) from
+    # the frontend (viewandme.com) — a genuinely cross-origin request,
     # unlike staging where nginx proxies both under one origin. Without an
     # explicit allow_headers, the browser's CORS preflight rejected the
     # custom X-Trusted-Device-Token header (sent on every request once a
