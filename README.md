@@ -62,6 +62,9 @@ Wrapped and whether each is unlocked. `GET /api/stats/wrapped/<year>` — the ye
 nothing about the current year can be previewed. Pass `?tz=<IANA zone>` so months and year
 boundaries are bucketed in the user's local time.
 
+2026 is the first year with a Wrapped (`FIRST_WRAPPED_YEAR`). An account created on or after a year's
+unlock date gets no Wrapped for that year; its first one is the next December's.
+
 Payloads are cached in Redis under a per-user version that every write of the user's own data bumps
 (`app/services/cache.py`). `WRAPPED_PREVIEW_UNLOCK=1` bypasses the date for local development only.
 

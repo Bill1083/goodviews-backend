@@ -21,9 +21,9 @@ logger = logging.getLogger(__name__)
 
 stats_bp = Blueprint("stats", __name__)
 
-# Any year before this has no film logs — the app didn't exist. Keeps the
-# per-year route from being probed with nonsense.
-EARLIEST_YEAR = 2020
+# The Wrapped launched in December 2026. Films logged before then still count
+# towards the dashboard, but no earlier year ever gets a Wrapped.
+FIRST_WRAPPED_YEAR = 2026
 
 
 def _now() -> datetime:
@@ -51,6 +51,14 @@ def _unlock(year: int, now: datetime) -> tuple[str, datetime | None]:
         now=now,
         unlock_month_day=cfg["WRAPPED_UNLOCK_MONTH_DAY"],
         preview=bool(cfg.get("WRAPPED_PREVIEW_UNLOCK")),
+    )
+
+
+def _joined_too_late(year: int, user) -> bool:
+    return stats.joined_too_late(
+        year,
+        getattr(user, "created_at", None),
+        unlock_month_day=current_app.config["WRAPPED_UNLOCK_MONTH_DAY"],
     )
 
 
@@ -116,7 +124,11 @@ def wrapped_availability():
     `current` is the year in its reveal window — non-null only between the
     unlock date and the end of that year, so before December the profile has
     nothing to announce and no countdown to give the game away. `history` is
-    every earlier year that produced a Wrapped, available all year round."""
+    every earlier year that produced a Wrapped, which Settings lists all year
+    round. The year turns over at the caller's own midnight: on UTC it would
+    linger on an Australian profile until late morning on 1 January.
+
+    A year the member joined too late for is in neither."""
     user = request.current_user
     tz = _parse_tz()
     if tz is None:
@@ -131,11 +143,13 @@ def wrapped_availability():
     per_year = Counter(stats.wrapped_years([dt], tz)[0] for dt in dates)
     min_films = current_app.config["WRAPPED_MIN_FILMS"]
 
+    this_year = now.astimezone(tz).year
+
     current = None
-    if _unlock(now.year, now)[0] == "ready":
-        films = per_year.get(now.year, 0)
+    if _unlock(this_year, now)[0] == "ready" and not _joined_too_late(this_year, user):
+        films = per_year.get(this_year, 0)
         current = {
-            "year": now.year,
+            "year": this_year,
             "status": "ready" if films >= min_films else "not_enough",
             "films": films,
             "min_films": min_films,
@@ -146,11 +160,11 @@ def wrapped_availability():
         for year, films in sorted(per_year.items(), reverse=True)
         # A past year below the threshold can never reach it (the year is
         # over), so it is simply not part of the history.
-        if EARLIEST_YEAR <= year < now.year and films >= min_films
+        if FIRST_WRAPPED_YEAR <= year < this_year and films >= min_films and not _joined_too_late(year, user)
     ]
 
     return jsonify({
-        "current_year": now.year,
+        "current_year": this_year,
         "server_time": now.isoformat(),
         "current": current,
         "history": history,
@@ -169,12 +183,15 @@ def wrapped_year(year: int):
         return jsonify({"error": "Invalid tz"}), 400
     now = _now()
 
-    if year < EARLIEST_YEAR or year > now.year:
+    if year < FIRST_WRAPPED_YEAR or year > now.year:
         return jsonify({"error": "No Wrapped for that year", "year": year}), 404
 
     status, unlocks_at = _unlock(year, now)
     if status == "locked":
         return jsonify({"error": "locked", "year": year, "unlocks_at": unlocks_at.isoformat()}), 423
+
+    if _joined_too_late(year, user):
+        return jsonify({"error": "No Wrapped for that year", "year": year}), 404
 
     user_id = str(user.id)
     key = _cache_key("wrapped", user_id, tz, f":{year}")
