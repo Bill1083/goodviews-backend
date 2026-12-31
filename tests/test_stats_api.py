@@ -92,8 +92,8 @@ def test_before_december_the_profile_is_told_nothing_about_this_year(client):
     body = client.get("/api/stats/wrapped", headers=AUTH).get_json()
     assert body["current_year"] == 2026
     assert body["current"] is None
-    # Only past years that actually produced a Wrapped; 2024 had 2 films.
-    assert body["history"] == [{"year": 2025, "films": 6}]
+    # 2025 had plenty of films, but the Wrapped didn't exist yet.
+    assert body["history"] == []
 
 
 def test_current_year_is_423_until_december_then_ready(client, monkeypatch):
@@ -110,7 +110,7 @@ def test_current_year_is_423_until_december_then_ready(client, monkeypatch):
 
     availability = client.get("/api/stats/wrapped", headers=AUTH).get_json()
     assert availability["current"] == {"year": 2026, "status": "ready", "films": 7, "min_films": 5}
-    assert availability["history"] == [{"year": 2025, "films": 6}]
+    assert availability["history"] == []
 
 
 def test_in_the_new_year_last_year_moves_into_the_history(client, monkeypatch):
@@ -118,8 +118,53 @@ def test_in_the_new_year_last_year_moves_into_the_history(client, monkeypatch):
     body = client.get("/api/stats/wrapped", headers=AUTH).get_json()
     assert body["current_year"] == 2027
     assert body["current"] is None
-    assert body["history"] == [{"year": 2026, "films": 7}, {"year": 2025, "films": 6}]
+    assert body["history"] == [{"year": 2026, "films": 7}]
     assert client.get("/api/stats/wrapped/2026", headers=AUTH).status_code == 200
+
+
+def _joined(monkeypatch, when):
+    user = SimpleNamespace(id="user-1", factors=[], created_at=when)
+    monkeypatch.setattr(auth_utils, "_validate_token", lambda token: user)
+
+
+def test_someone_who_joins_in_december_gets_no_wrapped_that_year(client, monkeypatch):
+    # Seven films logged in 2026, comfortably over the threshold.
+    _joined(monkeypatch, datetime(2026, 12, 2, tzinfo=UTC))
+    monkeypatch.setattr(stats_controller, "_now", lambda: DECEMBER)
+    assert client.get("/api/stats/wrapped", headers=AUTH).get_json()["current"] is None
+    assert client.get("/api/stats/wrapped/2026", headers=AUTH).status_code == 404
+
+    # ...and it doesn't turn up in their history once the year is over.
+    monkeypatch.setattr(stats_controller, "_now", lambda: NEW_YEAR)
+    body = client.get("/api/stats/wrapped", headers=AUTH).get_json()
+    assert body["current"] is None and body["history"] == []
+
+    # Their first one is the following December's.
+    monkeypatch.setattr(stats_controller, "_now", lambda: datetime(2027, 12, 5, tzinfo=UTC))
+    assert client.get("/api/stats/wrapped", headers=AUTH).get_json()["current"]["year"] == 2027
+
+
+def test_someone_who_joined_before_december_still_gets_theirs(client, monkeypatch):
+    _joined(monkeypatch, datetime(2026, 11, 30, 23, 59, tzinfo=UTC))
+    monkeypatch.setattr(stats_controller, "_now", lambda: DECEMBER)
+    assert client.get("/api/stats/wrapped", headers=AUTH).get_json()["current"]["status"] == "ready"
+    assert client.get("/api/stats/wrapped/2026", headers=AUTH).status_code == 200
+
+
+@pytest.mark.parametrize("tz, now, current, past", [
+    # 00:30 on 1 January in Sydney, while UTC is still on 31 December.
+    ("Australia/Sydney", datetime(2026, 12, 31, 13, 30, tzinfo=UTC), None, [2026]),
+    ("Australia/Sydney", datetime(2026, 12, 31, 12, 30, tzinfo=UTC), 2026, []),
+    # 17:00 on 31 December in Los Angeles, when UTC is already in January.
+    ("America/Los_Angeles", datetime(2027, 1, 1, 1, 0, tzinfo=UTC), 2026, []),
+])
+def test_the_year_turns_over_at_the_members_own_midnight(client, monkeypatch, tz, now, current, past):
+    monkeypatch.setattr(stats_controller, "_now", lambda: now)
+    body = client.get(f"/api/stats/wrapped?tz={tz}", headers=AUTH).get_json()
+    assert (body["current"] or {}).get("year") == current
+    assert [h["year"] for h in body["history"]] == past
+    # Whichever list it's in, it still plays.
+    assert client.get(f"/api/stats/wrapped/2026?tz={tz}", headers=AUTH).status_code == 200
 
 
 def test_preview_flag_unlocks_current_year_locally(client):
@@ -128,10 +173,18 @@ def test_preview_flag_unlocks_current_year_locally(client):
     assert client.get("/api/stats/wrapped", headers=AUTH).get_json()["current"]["year"] == 2026
 
 
-def test_past_year_below_threshold_and_out_of_range_years(client):
-    res = client.get("/api/stats/wrapped/2024", headers=AUTH)
+def test_a_past_year_below_the_threshold_is_not_in_the_history(client, monkeypatch):
+    monkeypatch.setattr(stats_controller, "_now", lambda: NEW_YEAR)
+    client.app.config["WRAPPED_MIN_FILMS"] = 8  # 2026 had 7
+    assert client.get("/api/stats/wrapped", headers=AUTH).get_json()["history"] == []
+    res = client.get("/api/stats/wrapped/2026", headers=AUTH)
     assert res.status_code == 200
     assert res.get_json()["status"] == "not_enough"
-    assert client.get("/api/stats/wrapped/2023", headers=AUTH).status_code == 404  # no activity
+
+
+def test_years_without_a_wrapped_are_404(client, monkeypatch):
+    assert client.get("/api/stats/wrapped/2025", headers=AUTH).status_code == 404  # before the Wrapped existed
+    monkeypatch.setattr(stats_controller, "_now", lambda: datetime(2028, 1, 2, tzinfo=UTC))
+    assert client.get("/api/stats/wrapped/2027", headers=AUTH).status_code == 404  # no activity
     assert client.get("/api/stats/wrapped/2030", headers=AUTH).status_code == 404  # future
     assert client.get("/api/stats/wrapped/1999", headers=AUTH).status_code == 404  # before the app existed

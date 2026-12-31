@@ -950,6 +950,19 @@ def unlock_status(year: int, *, now: datetime, unlock_month_day: str, preview: b
     return "locked", unlocks_at
 
 
+def joined_too_late(year: int, joined_at: datetime | None, *, unlock_month_day: str) -> bool:
+    """True if the account was created after `year`'s Wrapped had already come
+    out. A new member has no year to look back on (and shouldn't be nudged to
+    cram one in), so their first Wrapped is the following December's. An
+    unknown join date counts as an established member."""
+    if joined_at is None:
+        return False
+    if joined_at.tzinfo is None:
+        joined_at = joined_at.replace(tzinfo=timezone.utc)
+    month, day = _month_day(unlock_month_day)
+    return joined_at >= datetime(year, month, day, tzinfo=timezone.utc)
+
+
 def wrapped_years(review_dates: list[datetime], tz: tzinfo) -> list[int]:
     """Distinct years (in the user's local time) with at least one organic
     review, newest first."""
