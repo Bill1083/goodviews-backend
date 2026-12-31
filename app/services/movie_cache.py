@@ -6,7 +6,13 @@ from typing import Any
 
 from flask import current_app
 
-from app.services import tmdb
+from app.services import cache, tmdb
+from app.services.collection_ordering import (
+    filter_by_franchise_prefix,
+    franchise_display_name,
+    order_by_release_date,
+    order_collection_parts,
+)
 from app.services.pg import chunked, paginate
 from app.services.supabase_client import get_supabase
 
@@ -427,3 +433,125 @@ def get_movie_images(movie_id: int) -> dict:
     import movie_cache for movie_id-keyed data rather than app.services.tmdb
     directly. The images gallery stays Redis-backed — see tmdb.py."""
     return tmdb.get_movie_images(movie_id)
+
+
+def _slim_collection_part(p: dict) -> dict:
+    """Same slim movie-tile shape used throughout the app (e.g.
+    streaming_worlds._slim) — matches the frontend Movie type exactly, so
+    the collection endpoint needs no new TS type for its `parts` array."""
+    return {
+        "id": p["id"],
+        "title": p.get("title"),
+        "poster_path": p.get("poster_path"),
+        "backdrop_path": p.get("backdrop_path"),
+        "release_date": p.get("release_date"),
+        "vote_average": p.get("vote_average") or 0,
+        "genre_ids": p.get("genre_ids") or [],
+    }
+
+
+def get_movie_collection(movie_id: int) -> dict:
+    """{"collection": None} when the movie has no franchise, else
+    {"collection": {id, name, poster_path, backdrop_path, parts}}, parts
+    ordered sequels/prequels-first (see app.services.collection_ordering).
+
+    Reads collection_id off the already-persisted movies row first — zero
+    TMDB calls for the common case, since the modal's own GET /<id> details
+    fetch already ran get_movie() and populated that column (sql/008)
+    before this endpoint is ever called."""
+    supabase = get_supabase()
+
+    def _lookup() -> dict | None:
+        result = (
+            supabase.table("movies")
+            .select("collection_id, collection_name, title, core_updated_at")
+            .eq("id", movie_id)
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else None
+
+    row = _lookup()
+    if row is None or not row.get("core_updated_at"):
+        # Either never fetched at all, or only ever written as a bare
+        # candidate-pool stub (recommendations._upsert_movie_stub and
+        # friends — see their own docstrings — never set collection_id,
+        # and don't stamp core_updated_at either, which is exactly how we
+        # tell the two apart). A hugely popular movie like "The Dark
+        # Knight" is very likely to have been stub-inserted by someone
+        # else's For You/streaming-world candidate list long before anyone
+        # opens its own detail modal — a NULL collection_id on a row like
+        # that isn't evidence the movie has no franchise, just that
+        # nothing has actually looked yet. One full core-segment fetch
+        # settles it properly either way.
+        get_movie(movie_id, segments=("core",))
+        row = _lookup()
+
+    collection_id = row.get("collection_id") if row else None
+    seed_title = (row.get("title") if row else None) or ""
+    if not collection_id:
+        return _fallback_franchise_collection(movie_id, seed_title)
+
+    data = tmdb.get_collection_details(collection_id)
+    parts = [
+        p for p in (data.get("parts") or [])
+        if p.get("id") and p.get("id") != movie_id and p.get("title")
+    ]
+    ordered = order_collection_parts(parts, seed_title=seed_title)
+    return {
+        "collection": {
+            "id": data.get("id"),
+            "name": data.get("name"),
+            "poster_path": data.get("poster_path"),
+            "backdrop_path": data.get("backdrop_path"),
+            "parts": [_slim_collection_part(p) for p in ordered],
+        }
+    }
+
+
+# Not every real franchise has a TMDB collection object (e.g. the Tom Holland
+# Spider-Man trilogy isn't grouped into one) — see
+# collection_ordering.filter_by_franchise_prefix for the fallback itself.
+# Its result is cached per movie: unlike recommendations.py's own use of
+# tmdb.get_movie_recommendations (seed-specific, genuinely low repeat-hit-
+# rate there), this is keyed only on the movie_id, so many different users
+# opening the same popular standalone film's modal all share one cached
+# answer instead of each paying for their own TMDB call.
+_FRANCHISE_FALLBACK_TTL_DAYS = 14
+
+
+def _fallback_franchise_collection(movie_id: int, seed_title: str) -> dict:
+    if not seed_title:
+        return {"collection": None}
+    cache_key = f"franchise_fallback:{movie_id}"
+    cached = cache.cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        data = tmdb.get_movie_recommendations(movie_id)
+    except Exception:
+        logger.exception("Franchise fallback: recommendations fetch failed for movie %s", movie_id)
+        return {"collection": None}
+
+    candidates = [
+        p for p in (data.get("results") or [])
+        if p.get("id") and p.get("id") != movie_id and p.get("title")
+    ]
+    siblings = filter_by_franchise_prefix(candidates, seed_title=seed_title)
+    if siblings:
+        ordered = order_by_release_date(siblings)
+        result = {
+            "collection": {
+                "id": None,
+                "name": franchise_display_name(seed_title),
+                "poster_path": None,
+                "backdrop_path": None,
+                "parts": [_slim_collection_part(p) for p in ordered],
+            }
+        }
+    else:
+        result = {"collection": None}
+
+    cache.cache_set(cache_key, result, ttl=_FRANCHISE_FALLBACK_TTL_DAYS * 86400)
+    return result
