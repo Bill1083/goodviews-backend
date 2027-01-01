@@ -62,6 +62,14 @@ class Config:
     # only bound how long a payload can outlive a *friend's* activity.
     STATS_DASHBOARD_TTL_SECONDS = int(os.getenv("STATS_DASHBOARD_TTL_SECONDS", 60 * 60))
     STATS_WRAPPED_TTL_SECONDS = int(os.getenv("STATS_WRAPPED_TTL_SECONDS", 60 * 60 * 24))
+
+    # ─── Landing page banner (app/services/monthly_banner.py) ─────────────
+    # Without a key no new banners are made and the last one stays up.
+    ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    # One writes five jokes about the picture, the other picks and edits.
+    BANNER_WRITER_MODEL = os.getenv("BANNER_WRITER_MODEL", "claude-haiku-5-5")
+    BANNER_EDITOR_MODEL = os.getenv("BANNER_EDITOR_MODEL", "claude-opus-5-6")
+
     # Rate limiting
     RATELIMIT_DEFAULT = "200 per day;50 per hour"
     RATELIMIT_STORAGE_URI = os.getenv("REDIS_URL", "memory://")

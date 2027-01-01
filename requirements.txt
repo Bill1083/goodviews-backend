@@ -8,3 +8,4 @@ supabase==2.5.1
 bleach==6.1.0
 redis==5.0.7
 tzdata==2026.4
+anthropic==2.25.0
