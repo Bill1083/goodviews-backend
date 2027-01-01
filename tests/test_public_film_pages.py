@@ -1,14 +1,17 @@
 """What the public film pages and the film sitemap expose: totals only, never
-who rated what, and only once enough members have rated a film. Also the
-slug rule the client mirrors, and the API's security headers."""
+who rated what, and only once enough members have rated a film. Which films
+a signed-out visitor can open at all. Also the slug rule the client mirrors,
+and the API's security headers."""
 import xml.etree.ElementTree as ET
+from types import SimpleNamespace
 
 import pytest
 
 from app import create_app
 from app.controllers import movies as movies_controller
 from app.controllers import sitemap as sitemap_controller
-from app.services import community, sitemap
+from app.services import community, movie_cache, public_films, sitemap, tmdb
+from app.utils import auth as auth_utils
 from app.utils.slug import film_path, slugify
 from tests.fakes import FakeSupabase
 
@@ -124,6 +127,8 @@ def test_an_empty_sitemap_is_still_valid():
 
 # ─── Routes ──────────────────────────────────────────────────────────────────
 
+TRENDING = 900
+
 @pytest.fixture
 def client(monkeypatch):
     app = create_app()
@@ -134,6 +139,7 @@ def client(monkeypatch):
         monkeypatch.setattr(module, "get_supabase", lambda: db)
         monkeypatch.setattr(module, "cache_get", lambda key: store.get(key))
         monkeypatch.setattr(module, "cache_set", lambda key, value, ttl=None: store.__setitem__(key, value))
+    monkeypatch.setattr(tmdb, "get_trending_movies", lambda page=1: {"results": [{"id": TRENDING}]})
     with app.test_client() as c:
         c.store = store
         yield c
@@ -162,3 +168,88 @@ def test_api_responses_carry_security_headers(client):
 
     secure = client.get("/api/health", headers={"X-Forwarded-Proto": "https"})
     assert secure.headers["Strict-Transport-Security"].startswith("max-age=")
+
+
+# ─── What a signed-out visitor can open ──────────────────────────────────────
+
+MEMBER = {"Authorization": "Bearer good"}
+POPULAR, OBSCURE, NEVER_OPENED = 27205, 555, 777777
+
+
+@pytest.fixture
+def films(client, monkeypatch):
+    """Film rows, with every TMDB fetch and database write recorded."""
+    db = sitemap_db()
+    db.tables["movies"] += [
+        {"id": POPULAR, "title": "Inception", "vote_count": public_films.POPULAR_MIN_VOTES},
+        {"id": OBSCURE, "title": "Obscure", "vote_count": public_films.POPULAR_MIN_VOTES - 1},
+    ]
+    fetched = []
+
+    def fetch(movie_id, _segments):
+        fetched.append(movie_id)
+        return {"id": movie_id, "title": "Fetched"}
+
+    monkeypatch.setattr(tmdb, "fetch_movie_segments", fetch)
+    for module in (movies_controller, movie_cache):
+        monkeypatch.setattr(module, "get_supabase", lambda: db)
+    member = SimpleNamespace(id="member", factors=[])
+    monkeypatch.setattr(auth_utils, "_validate_token", lambda token: member if token == "good" else None)
+    return SimpleNamespace(db=db, fetched=fetched)
+
+
+def no_side_effects(films):
+    return not films.fetched and all(entry[0] == "select" for entry in films.db.log)
+
+
+@pytest.mark.parametrize("path", ["", "/community"])
+@pytest.mark.parametrize("movie_id", [TRENDING, POPULAR, 603])  # landing page, well known, rated by 3 members
+def test_visitors_can_open_the_public_films(client, films, movie_id, path):
+    assert client.get(f"/api/movies/{movie_id}{path}").status_code == 200
+
+
+@pytest.mark.parametrize("path", ["", "/community", "/images", "/collection"])
+@pytest.mark.parametrize("movie_id", [OBSCURE, NEVER_OPENED, 13])  # 13: only 2 members rated it
+def test_other_films_need_a_login_and_cost_nothing(client, films, movie_id, path):
+    res = client.get(f"/api/movies/{movie_id}{path}")
+    assert res.status_code == 401
+    assert no_side_effects(films)
+
+
+def test_a_bad_token_counts_as_signed_out(client, films):
+    res = client.get(f"/api/movies/{NEVER_OPENED}", headers={"Authorization": "Bearer bad"})
+    assert (res.status_code, res.get_json()["code"]) == (401, "login_required")
+    assert no_side_effects(films)
+
+
+@pytest.mark.parametrize("movie_id", [OBSCURE, NEVER_OPENED, 13])
+def test_members_can_open_any_film(client, films, movie_id):
+    assert client.get(f"/api/movies/{movie_id}", headers=MEMBER).status_code == 200
+    assert client.get(f"/api/movies/{movie_id}/community", headers=MEMBER).status_code == 200
+
+
+def test_every_film_in_the_sitemap_is_public(films):
+    listed = [f["movie_id"] for f in sitemap.indexable_films(films.db)]
+    assert listed and all(public_films.is_public(films.db, movie_id) for movie_id in listed)
+
+
+def test_tmdb_being_down_does_not_open_or_break_anything(client, films, monkeypatch):
+    def down(page=1):
+        raise RuntimeError("TMDB is down")
+
+    monkeypatch.setattr(tmdb, "get_trending_movies", down)
+    assert client.get(f"/api/movies/{POPULAR}").status_code == 200
+    assert client.get(f"/api/movies/{NEVER_OPENED}").status_code == 401
+
+
+def test_search_and_later_list_pages_are_for_members(client, films, monkeypatch):
+    asked = []
+    monkeypatch.setattr(tmdb, "search_movies", lambda q, page: asked.append(q) or {"results": []})
+    monkeypatch.setattr(tmdb, "get_top_rated_movies", lambda page=1: {"results": []})
+    assert client.get("/api/movies/search?q=x").status_code == 401
+    assert not asked
+    assert client.get("/api/movies/search?q=x", headers=MEMBER).status_code == 200
+    for name in ("trending", "top-rated"):  # the landing and log-in screens show page 1
+        assert client.get(f"/api/movies/{name}").status_code == 200
+        assert client.get(f"/api/movies/{name}?page=2").status_code == 401
+        assert client.get(f"/api/movies/{name}?page=2", headers=MEMBER).status_code == 200

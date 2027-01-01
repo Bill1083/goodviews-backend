@@ -70,8 +70,12 @@ Payloads are cached in Redis under a per-user version that every write of the us
 
 ## Public film pages + sitemap
 
-The website has a public page per film (`/film/603-the-matrix`). Two public endpoints back it:
+The website has a page per film (`/film/603-the-matrix`). Members can open any film. Signed-out
+visitors can open the trending list on the landing page, stored films with at least 1,000 TMDB votes,
+and films 3 or more members have rated (`app/services/public_films.py`); anything else answers 401
+without calling TMDB or writing to the database. Film search, images and franchise rows need a login.
 
+- `GET /api/movies/<id>` — the film itself.
 - `GET /api/movies/<id>/community` — how members rated the film: totals only (count, average, and
   the 1–5 star spread), never who rated it. The average and spread appear only once at least
   3 members have rated the film (`COMMUNITY_MIN_RATINGS` in `app/services/community.py`).

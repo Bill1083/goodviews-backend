@@ -1,10 +1,13 @@
 """GET /api/movies/<id>/collection — the franchise "Universe" row's data
 source. No-collection is a zero-TMDB-call path; a TMDB failure degrades to
 502, never an unhandled 500."""
+from types import SimpleNamespace
+
 import pytest
 
 from app import create_app
 from app.services import movie_cache
+from app.utils import auth as auth_utils
 from tests.fakes import FakeSupabase
 
 
@@ -12,6 +15,8 @@ from tests.fakes import FakeSupabase
 def client(monkeypatch):
     app = create_app()
     app.config.update(TESTING=True, RATELIMIT_ENABLED=False)
+    member = SimpleNamespace(id="member", factors=[])
+    monkeypatch.setattr(auth_utils, "_validate_token", lambda token: member if token == "good" else None)
 
     def make(tables):
         db = FakeSupabase(tables)
@@ -19,6 +24,7 @@ def client(monkeypatch):
         return db
 
     with app.test_client() as c:
+        c.environ_base["HTTP_AUTHORIZATION"] = "Bearer good"  # the row is for members
         yield c, make
 
 
