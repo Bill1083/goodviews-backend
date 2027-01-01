@@ -1,6 +1,6 @@
 import re
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify, make_response, request
 import requests as http_requests
 
 from app import limiter
@@ -281,7 +281,14 @@ def update_profile():
 
 @profile_bp.delete("/")
 @require_auth
-@limiter.limit("3 per hour")
+@limiter.limit(
+    "3 per hour",
+    # A failure on our side doesn't use up one of the member's tries.
+    deduct_when=lambda response: response.status_code < 500,
+    on_breach=lambda _limit: make_response(
+        jsonify({"error": "That's too many tries. Please wait an hour and try again."}), 429
+    ),
+)
 def delete_account():
     """Permanently delete the authenticated user's account and all associated data.
 
