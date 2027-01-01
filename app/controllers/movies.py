@@ -3,10 +3,10 @@ import logging
 from flask import Blueprint, jsonify, request
 
 from app import limiter
-from app.utils.auth import require_auth
+from app.utils.auth import is_signed_in, require_auth
 from app.utils.sanitize import sanitize_text
 from app.utils.social import filter_friend_ids, filter_owned_group_ids
-from app.services import community, tmdb
+from app.services import community, public_films, tmdb
 from app.services import movie_cache
 from app.services import daily_picks, recommendations, streaming_picks, streaming_worlds
 from app.services.cache import cache_get, cache_set
@@ -19,7 +19,12 @@ logger = logging.getLogger(__name__)
 movies_bp = Blueprint("movies", __name__)
 
 
+def _login_required():
+    return jsonify({"error": "Log in to see this", "code": "login_required"}), 401
+
+
 @movies_bp.get("/search")
+@require_auth
 @limiter.limit("60 per minute")
 def search():
     query = request.args.get("q", "").strip()
@@ -41,9 +46,12 @@ def search():
 @movies_bp.get("/trending")
 @limiter.limit("60 per minute")
 def trending():
-    """Most popular / most talked-about movies this week."""
+    """Most popular / most talked-about movies this week. The landing page
+    shows page 1; the rest is for members."""
     page = request.args.get("page", 1, type=int)
     page = max(1, min(page, 500))
+    if page > 1 and not is_signed_in():
+        return _login_required()
 
     try:
         data = tmdb.get_trending_movies(page)
@@ -55,9 +63,12 @@ def trending():
 @movies_bp.get("/top-rated")
 @limiter.limit("60 per minute")
 def top_rated():
-    """All-time top-rated movies."""
+    """All-time top-rated movies. The log-in screen shows page 1; the rest is
+    for members."""
     page = request.args.get("page", 1, type=int)
     page = max(1, min(page, 500))
+    if page > 1 and not is_signed_in():
+        return _login_required()
 
     try:
         data = tmdb.get_top_rated_movies(page)
@@ -205,7 +216,10 @@ def not_interested():
 @movies_bp.get("/<int:movie_id>")
 @limiter.limit("60 per minute")
 def details(movie_id: int):
+    """Any film for members; for visitors, the ones public_films allows."""
     try:
+        if not is_signed_in() and not public_films.is_public(get_supabase(), movie_id):
+            return _login_required()
         data = movie_cache.get_movie(movie_id)
         return jsonify(data)
     except Exception as exc:
@@ -218,13 +232,15 @@ COMMUNITY_CACHE_TTL_SECONDS = 15 * 60
 @movies_bp.get("/<int:movie_id>/community")
 @limiter.limit("60 per minute")
 def community_stats(movie_id: int):
-    """Public: how members as a whole rated a film — totals only, for the
-    film's public page (see app.services.community)."""
+    """How members as a whole rated a film — totals only, for the film's page
+    (see app.services.community). Open to whoever can open the film."""
     key = f"community:{movie_id}"
-    cached = cache_get(key)
-    if cached is not None:
-        return jsonify(cached)
     try:
+        if not is_signed_in() and not public_films.is_public(get_supabase(), movie_id):
+            return _login_required()
+        cached = cache_get(key)
+        if cached is not None:
+            return jsonify(cached)
         data = community.community_stats(get_supabase(), movie_id)
     except Exception as exc:
         return server_error("Failed to fetch community ratings", exc, 500)
@@ -233,6 +249,7 @@ def community_stats(movie_id: int):
 
 
 @movies_bp.get("/<int:movie_id>/images")
+@require_auth
 @limiter.limit("60 per minute")
 def images(movie_id: int):
     try:
@@ -243,6 +260,7 @@ def images(movie_id: int):
 
 
 @movies_bp.get("/<int:movie_id>/collection")
+@require_auth
 @limiter.limit("60 per minute")
 def collection(movie_id: int):
     """The movie's franchise, if any — other sequels/prequels/spin-offs to

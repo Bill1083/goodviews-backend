@@ -40,6 +40,30 @@ def _validate_token(token: str):
     return user_response.user if user_response else None
 
 
+def _authenticate():
+    """(user, None) for a request from a fully signed-in member, otherwise
+    (None, what's missing). See require_auth for the MFA rule."""
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return None, "Missing or invalid Authorization header"
+
+    token = auth_header.split(" ", 1)[1]
+    user = _validate_token(token)
+    if not user:
+        return None, "Invalid or expired token"
+
+    if _has_verified_mfa_factor(user) and _decode_aal(token) != "aal2":
+        if not _is_trusted_device(str(user.id)):
+            return None, "MFA verification required"
+
+    return user, None
+
+
+def is_signed_in() -> bool:
+    """For endpoints that are public but show members more."""
+    return _authenticate()[0] is not None
+
+
 def require_auth(f):
     """Validates the bearer JWT and, for any account with a verified MFA
     factor enrolled, also requires AAL2 (or a valid trusted-device token) —
@@ -48,18 +72,9 @@ def require_auth(f):
 
     @wraps(f)
     def decorated(*args, **kwargs):
-        auth_header = request.headers.get("Authorization", "")
-        if not auth_header.startswith("Bearer "):
-            return jsonify({"error": "Missing or invalid Authorization header"}), 401
-
-        token = auth_header.split(" ", 1)[1]
-        user = _validate_token(token)
-        if not user:
-            return jsonify({"error": "Invalid or expired token"}), 401
-
-        if _has_verified_mfa_factor(user) and _decode_aal(token) != "aal2":
-            if not _is_trusted_device(str(user.id)):
-                return jsonify({"error": "MFA verification required"}), 401
+        user, error = _authenticate()
+        if error:
+            return jsonify({"error": error}), 401
 
         request.current_user = user
         return f(*args, **kwargs)
