@@ -32,9 +32,12 @@ import hashlib
 import logging
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone, tzinfo
 
-from app.services import streaming_picks, tmdb
+from flask import current_app
+
+from app.services import movie_cache, streaming_picks, tmdb
 from app.services.movie_cache import GENRE_MAP
 from app.services.pg import paginate
 from app.services.recommendations import (
@@ -72,6 +75,10 @@ BRANCH_MIN_VOTES = {"vote_average.desc": 250, "popularity.desc": 100}
 BRANCH_SORTS = tuple(BRANCH_MIN_VOTES)
 BRANCH_MAX_PAGE = 3
 BRANCHABLE_GENRES = frozenset(GENRE_MAP) - {10770}  # never TV movies
+
+# How long a fetch of the picks will wait for missing wide images, all
+# together. Past this the tile shows the poster and a later fetch has them.
+IMAGE_BUDGET_SECONDS = 2.5
 
 
 # ─── The day ─────────────────────────────────────────────────────────────────
@@ -313,6 +320,36 @@ def history(row: dict | None, today: date) -> list[dict]:
     return list(kept.values())
 
 
+# ─── Images ──────────────────────────────────────────────────────────────────
+
+def _fill_missing_backdrops(films: list[dict]) -> None:
+    """Look up the wide image for any pick stored without one: the tiles are
+    built around it. Saved with the film, so each is fetched once; a film TMDB
+    has no wide image for is only asked about again when its media segment
+    goes stale. Never fails the picks."""
+    missing = [m for m in films if not m.get("backdrop_path")]
+    if not missing:
+        return
+    app = current_app._get_current_object()
+
+    def _lookup(film: dict) -> str | None:
+        with app.app_context():
+            return movie_cache.get_movie(film["id"], segments=("media",)).get("backdrop_path")
+
+    executor = ThreadPoolExecutor(max_workers=len(missing))
+    try:
+        futures = {executor.submit(_lookup, m): m for m in missing}
+        done, _ = wait(futures, timeout=IMAGE_BUDGET_SECONDS)
+        for future in done:
+            film = futures[future]
+            try:
+                film["backdrop_path"] = future.result()
+            except Exception:
+                logger.exception("No wide image for pick %s", film["id"])
+    finally:
+        executor.shutdown(wait=False)
+
+
 # ─── Public API ──────────────────────────────────────────────────────────────
 
 def get_daily_picks(user_id: str, tz: tzinfo, force: bool = False, now: datetime | None = None) -> dict:
@@ -331,7 +368,9 @@ def get_daily_picks(user_id: str, tz: tzinfo, force: bool = False, now: datetime
         todays = todays + new
         recent = past + [{"movie_id": it["movie_id"], "day": today.isoformat()} for it in new]
         _save_row(supabase, user_id, todays, recent, now)
-    return _hydrate(todays, supabase)
+    data = _hydrate(todays, supabase)
+    _fill_missing_backdrops(data["results"])
+    return data
 
 
 # How many drop-and-refill rounds to try, and a hard wall-clock budget for
