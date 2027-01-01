@@ -113,6 +113,10 @@ def _extract_segment_fields(seg: str, tmdb_data: dict) -> dict:
         return {
             "title": tmdb_data.get("title"),
             "poster_path": tmdb_data.get("poster_path"),
+            # Also part of every /movie/{id} payload. A film first stored by a
+            # core-only fetch (scoring recommendation candidates) must keep it:
+            # the stub written afterwards is insert-only, so it can't add it.
+            "backdrop_path": tmdb_data.get("backdrop_path"),
             "release_date": tmdb_data.get("release_date"),
             "vote_average": tmdb_data.get("vote_average"),
             "genre_ids": [g["id"] for g in genres] or None,

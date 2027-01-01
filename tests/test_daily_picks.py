@@ -2,6 +2,7 @@
 the two ways a day's films are chosen, and what is stored between fetches.
 PostgREST and TMDB are faked; the user's taste signals are injected."""
 import random
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import pytest
 
 from app import create_app
 from app.controllers import movies as movies_controller
-from app.services import daily_picks
+from app.services import daily_picks, movie_cache, recommendations
 from app.services.recommendations import UserSignals
 from app.utils import auth as auth_utils
 from tests.fakes import FakeProfileTable, FakeSupabase
@@ -489,3 +490,75 @@ def test_a_failed_daily_drop_does_not_fail_the_dismissal(client, monkeypatch):
     res = client.post("/api/movies/not-interested", json={"movie_id": 2}, headers=AUTH)
     assert res.status_code == 200
     assert res.get_json() == {"replacement": {"id": 5}, "daily_pick_dropped": False}
+
+
+# ─── Wide images ─────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def picks_without_images(monkeypatch):
+    """Every film the picks can come from is stored without a wide image."""
+    env = setup(monkeypatch)
+    for row in env.db.tables["movies"]:
+        row["backdrop_path"] = None
+    env.fetched = []
+
+    def fetch(movie_id, _segments):
+        env.fetched.append(movie_id)
+        return tmdb_film(movie_id)
+
+    monkeypatch.setattr(movie_cache, "get_supabase", lambda: env.db)
+    monkeypatch.setattr(movie_cache.tmdb, "fetch_movie_segments", fetch)
+    with create_app().app_context():
+        yield env
+
+
+def todays_picks():
+    return daily_picks.get_daily_picks(USER, UTC, now=noon(find_day("shuffle")))["results"]
+
+
+def test_picks_stored_without_a_wide_image_get_one_and_keep_it(picks_without_images):
+    env = picks_without_images
+    first, second = todays_picks(), todays_picks()
+    for picks in (first, second):
+        assert [m["backdrop_path"] for m in picks] == [f"/b{m['id']}.jpg" for m in first]
+    assert sorted(env.fetched) == sorted(m["id"] for m in first)  # fetched once each, then stored
+
+
+def test_a_film_with_no_wide_image_at_all_is_not_looked_up_every_time(picks_without_images, monkeypatch):
+    env = picks_without_images
+
+    def fetch(movie_id, _segments):
+        env.fetched.append(movie_id)
+        return {**tmdb_film(movie_id), "backdrop_path": None}
+
+    monkeypatch.setattr(movie_cache.tmdb, "fetch_movie_segments", fetch)
+    for _ in range(3):
+        assert [m["backdrop_path"] for m in todays_picks()] == [None] * 3
+    assert len(env.fetched) == 3
+
+
+def test_a_failed_image_lookup_still_shows_the_picks(picks_without_images, monkeypatch):
+    def fetch(movie_id, _segments):
+        raise RuntimeError("TMDB reset the connection")
+
+    monkeypatch.setattr(movie_cache.tmdb, "fetch_movie_segments", fetch)
+    assert [m["backdrop_path"] for m in todays_picks()] == [None] * 3
+
+
+def test_a_slow_image_lookup_does_not_hold_up_the_picks(picks_without_images, monkeypatch):
+    monkeypatch.setattr(daily_picks, "IMAGE_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(movie_cache, "get_movie", lambda movie_id, segments: time.sleep(1) or {})
+    started = time.monotonic()
+    assert len(todays_picks()) == 3
+    assert time.monotonic() - started < 0.8
+
+
+def test_scoring_a_new_film_stores_its_wide_image(monkeypatch):
+    """The source of the blurred tiles: a film first stored while being scored
+    lost its wide image, and the insert-only stub after it couldn't add one."""
+    db = FakeSupabase({"movies": []})
+    monkeypatch.setattr(movie_cache, "get_supabase", lambda: db)
+    monkeypatch.setattr(movie_cache.tmdb, "fetch_movie_segments", lambda movie_id, _segments: tmdb_film(movie_id))
+    with create_app().app_context():
+        recommendations._fetch_credits([767])
+    assert db.tables["movies"][0]["backdrop_path"] == "/b767.jpg"
