@@ -5,7 +5,7 @@ from flask import Blueprint, jsonify, request
 from app import limiter
 from app.utils.auth import is_signed_in, require_auth
 from app.utils.sanitize import sanitize_text
-from app.utils.social import filter_friend_ids, filter_owned_group_ids
+from app.utils.social import filter_friend_ids, filter_owned_group_ids, send_recommendations
 from app.services import community, public_films, tmdb
 from app.services import movie_cache
 from app.services import daily_picks, recommendations, streaming_picks, streaming_worlds
@@ -331,38 +331,7 @@ def recommend_movie():
             for m in members.data:
                 recipient_ids.add(m["user_id"])
 
-        # Don't notify yourself
-        recipient_ids.discard(str(user.id))
-
-        if recipient_ids:
-            # Skip anyone who already has an un-dismissed recommendation of
-            # this exact movie from this exact sender — a double-tap (common
-            # on mobile) re-firing this request shouldn't leave two identical
-            # notifications sitting in someone's feed.
-            existing = (
-                supabase.table("notifications")
-                .select("user_id")
-                .eq("sender_id", str(user.id))
-                .eq("movie_id", movie_id)
-                .eq("dismissed", False)
-                .in_("user_id", list(recipient_ids))
-                .execute()
-            )
-            already_notified = {r["user_id"] for r in existing.data}
-            recipient_ids -= already_notified
-
-        if recipient_ids:
-            notif_rows = [
-                {
-                    "user_id": rid,
-                    "sender_id": str(user.id),
-                    "movie_id": movie_id,
-                    "message": "recommended a movie to you",
-                }
-                for rid in recipient_ids
-            ]
-            supabase.table("notifications").insert(notif_rows).execute()
-
-        return jsonify({"message": "Sent", "recipient_count": len(recipient_ids)}), 200
+        sent = send_recommendations(supabase, str(user.id), movie_id, recipient_ids)
+        return jsonify({"message": "Sent", "recipient_count": sent}), 200
     except Exception as exc:
         return server_error("Failed to send recommendation", exc, 500)

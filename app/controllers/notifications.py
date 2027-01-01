@@ -8,6 +8,42 @@ from app.utils.errors import server_error
 notifications_bp = Blueprint("notifications", __name__)
 
 
+def _one_per_film(notifs: list[dict]) -> list[dict]:
+    """Each film once per sender, in the order given (newest first). Copies
+    exist from before sending skipped them, and two simultaneous requests can
+    still make one. Seen counts as seen whichever copy was opened."""
+    kept: dict[tuple, dict] = {}
+    for n in notifs:
+        first = kept.setdefault((n.get("sender_id"), n.get("movie_id")), n)
+        if n.get("is_read"):
+            first["is_read"] = True
+    return list(kept.values())
+
+
+def _update_with_copies(supabase, user_id: str, notif_id: str, changes: dict) -> bool:
+    """Apply `changes` to a recommendation and any copies of it (same film,
+    same sender), so a hidden copy doesn't reappear once this one is dealt
+    with. False if it isn't one of the user's."""
+    found = (
+        supabase.table("notifications")
+        .select("sender_id, movie_id")
+        .eq("id", notif_id)
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+    )
+    if not found.data:
+        return False
+    row = found.data[0]
+    query = supabase.table("notifications").update(changes).eq("user_id", user_id)
+    if row.get("sender_id") and row.get("movie_id"):
+        query = query.eq("sender_id", row["sender_id"]).eq("movie_id", row["movie_id"])
+    else:
+        query = query.eq("id", notif_id)
+    query.execute()
+    return True
+
+
 @notifications_bp.get("/recommendations")
 @require_auth
 @limiter.limit("60 per minute")
@@ -28,7 +64,7 @@ def get_recommendations():
             .execute()
         )
 
-        notifs = result.data
+        notifs = _one_per_film(result.data)
 
         # Resolve sender usernames and fetch their review for each movie
         sender_ids = list({n["sender_id"] for n in notifs if n.get("sender_id")})
@@ -73,14 +109,7 @@ def mark_read(notif_id: str):
     user = request.current_user
     supabase = get_supabase()
     try:
-        result = (
-            supabase.table("notifications")
-            .update({"is_read": True})
-            .eq("id", notif_id)
-            .eq("user_id", str(user.id))
-            .execute()
-        )
-        if not result.data:
+        if not _update_with_copies(supabase, str(user.id), notif_id, {"is_read": True}):
             return jsonify({"error": "Notification not found"}), 404
         return jsonify({"updated": True}), 200
     except Exception as exc:
@@ -95,14 +124,7 @@ def dismiss(notif_id: str):
     user = request.current_user
     supabase = get_supabase()
     try:
-        result = (
-            supabase.table("notifications")
-            .update({"dismissed": True, "is_read": True})
-            .eq("id", notif_id)
-            .eq("user_id", str(user.id))
-            .execute()
-        )
-        if not result.data:
+        if not _update_with_copies(supabase, str(user.id), notif_id, {"dismissed": True, "is_read": True}):
             return jsonify({"error": "Notification not found"}), 404
         return jsonify({"dismissed": True}), 200
     except Exception as exc:

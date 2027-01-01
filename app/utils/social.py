@@ -29,6 +29,38 @@ def filter_owned_group_ids(supabase, user_id: str, group_ids: list[str]) -> set[
     return {r["id"] for r in result.data}
 
 
+def send_recommendations(supabase, sender_id: str, movie_id: int, recipient_ids: set[str]) -> int:
+    """Recommend a film to these people, skipping anyone who already has it
+    from this sender and hasn't dismissed it. Every way of sending a film
+    (Send to Friends, sharing a new review, sharing an old one) goes through
+    here, so using two of them doesn't put the film in a friend's list twice.
+    Returns how many were sent."""
+    recipients = set(recipient_ids) - {sender_id}
+    if not recipients:
+        return 0
+    pending = (
+        supabase.table("notifications")
+        .select("user_id")
+        .eq("sender_id", sender_id)
+        .eq("movie_id", movie_id)
+        .eq("dismissed", False)
+        .in_("user_id", list(recipients))
+        .execute()
+    )
+    recipients -= {r["user_id"] for r in pending.data}
+    if recipients:
+        supabase.table("notifications").insert([
+            {
+                "user_id": rid,
+                "sender_id": sender_id,
+                "movie_id": movie_id,
+                "message": "recommended a movie to you",
+            }
+            for rid in recipients
+        ]).execute()
+    return len(recipients)
+
+
 # What a visitor may see of someone else's profile. Deliberately excludes the
 # private half of the row (mute flags, onboarding state, has_onboarded).
 PUBLIC_PROFILE_COLUMNS = (

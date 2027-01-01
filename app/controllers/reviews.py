@@ -7,7 +7,7 @@ from flask import Blueprint, current_app, jsonify, request
 from app import limiter
 from app.utils.auth import require_auth
 from app.utils.sanitize import sanitize_text
-from app.utils.social import filter_friend_ids, filter_owned_group_ids
+from app.utils.social import filter_friend_ids, filter_owned_group_ids, send_recommendations
 from app.services.supabase_client import get_supabase
 from app.services import cache, daily_picks, movie_cache
 from app.utils.errors import server_error
@@ -228,19 +228,9 @@ def create_review():
                 members = supabase.table("group_members").select("user_id").eq("group_id", gid).execute()
                 for m in members.data:
                     recipient_ids.add(m["user_id"])
-            recipient_ids.discard(str(user.id))
 
-            if recipient_ids and review.get("id"):
-                notif_rows = [
-                    {
-                        "user_id": rid,
-                        "sender_id": str(user.id),
-                        "movie_id": movie_id,
-                        "message": "recommended a movie to you",
-                    }
-                    for rid in recipient_ids
-                ]
-                supabase.table("notifications").insert(notif_rows).execute()
+            if review.get("id"):
+                send_recommendations(supabase, str(user.id), movie_id, recipient_ids)
 
             # Record in group_recommendations for feed tracking (non-fatal if it fails)
             if allowed_group_ids:
@@ -331,19 +321,7 @@ def update_review(review_id: str):
             members = supabase.table("group_members").select("user_id").eq("group_id", gid).execute()
             for m in members.data:
                 recipient_ids.add(m["user_id"])
-        recipient_ids.discard(str(user.id))
-
-        if recipient_ids:
-            notif_rows = [
-                {
-                    "user_id": rid,
-                    "sender_id": str(user.id),
-                    "movie_id": existing["movie_id"],
-                    "message": "recommended a movie to you",
-                }
-                for rid in recipient_ids
-            ]
-            supabase.table("notifications").insert(notif_rows).execute()
+        send_recommendations(supabase, str(user.id), existing["movie_id"], recipient_ids)
 
         if allowed_group_ids:
             try:
