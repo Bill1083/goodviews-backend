@@ -53,17 +53,18 @@ Run these from cron (they are not triggered by the app itself):
 | `flask --app run.py refresh-stale-movies` | monthly | TMDB terms: refresh cached data older than 150 days |
 | `flask --app run.py backfill-movie-extras` | once after `sql/008` | fill the stats columns for reviewed/watchlisted films |
 | `flask --app run.py repair-missing-backdrops` | once, after deploying the stub fix | re-fetch films whose backdrop the old recommendation stubs blanked |
-| `flask --app run.py monthly-banner` | daily, 1st to 5th | landing page banner: a film still with a joke; stops once the month has one |
 
 ## Monthly banner
 
-Needs `sql/016` and `ANTHROPIC_API_KEY` (an API key from platform.claude.com). Once a month a cheap model
-writes five jokes about one film still and a stronger one picks and edits the best: two calls, about 2 cents.
-Only the still and the film's title are sent. Without a key, or if nothing is good enough, the last banner stays.
+Needs `sql/016`. The landing page shows a popular film's still with a two-line joke for a subtitle. The
+month's first visit picks the film; the joke is one of three (`JOKES` in `app/services/monthly_banner.py`),
+taking turns month by month. Nothing to schedule. To change it, `flask --app run.py monthly-banner` with:
 
-- `monthly-banner --try`: show a joke and its cost without changing the site
-- `monthly-banner --use 4`: swap in another of this month's five (free)
-- `monthly-banner --redo`: different film, new jokes
+- `--use 2`: a different joke on the same picture
+- `--redo`: a different film
+- `--ai`: a joke written about the picture by AI. Needs `ANTHROPIC_API_KEY`, costs about 2 cents, and sends
+  only the still and the film's title. This is the only thing that ever calls the AI.
+- `--try`: show what any of these would make, without changing the site
 
 ## Taste stats + Wrapped
 

@@ -64,7 +64,7 @@ class Config:
     STATS_WRAPPED_TTL_SECONDS = int(os.getenv("STATS_WRAPPED_TTL_SECONDS", 60 * 60 * 24))
 
     # ─── Landing page banner (app/services/monthly_banner.py) ─────────────
-    # Without a key no new banners are made and the last one stays up.
+    # Only used by `monthly-banner --ai`. Having a key switches nothing on.
     ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
     # One writes five jokes about the picture, the other picks and edits.
     BANNER_WRITER_MODEL = os.getenv("BANNER_WRITER_MODEL", "claude-haiku-5-5")
