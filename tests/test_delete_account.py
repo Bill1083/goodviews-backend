@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import create_app, limiter
+from app.config import Config
 from app.controllers import profile as profile_controller
 from app.services import accounts
 from app.utils import auth as auth_utils
@@ -79,6 +80,7 @@ def rows():
 
 @pytest.fixture
 def site(monkeypatch):
+    monkeypatch.setattr(Config, "RATELIMIT_STORAGE_URI", "memory://")
     app = create_app()
     app.config.update(TESTING=True, SUPABASE_URL="https://db.test", SUPABASE_SERVICE_ROLE_KEY="service")
     monkeypatch.setattr(limiter, "enabled", False)
@@ -145,6 +147,25 @@ def test_if_the_database_stops_part_way_the_account_survives(site):
 
     site.db.broken = set()
     assert site.press().status_code == 200
+
+
+def test_failures_on_our_side_do_not_use_up_tries(site, monkeypatch):
+    monkeypatch.setattr(limiter, "enabled", True)
+    limiter.reset()
+    site.login_down = True
+    assert [site.press().status_code for _ in range(5)] == [500] * 5
+    site.login_down = False
+    assert site.press().status_code == 200
+
+
+def test_too_many_wrong_names_says_so_in_plain_words(site, monkeypatch):
+    monkeypatch.setattr(limiter, "enabled", True)
+    limiter.reset()
+    assert [site.press("nope").status_code for _ in range(3)] == [409] * 3
+    res = site.press()
+    assert res.status_code == 429
+    assert res.get_json() == {"error": "That's too many tries. Please wait an hour and try again."}
+    assert ME in site.logins
 
 
 def test_every_link_to_a_profile_is_cleared():
