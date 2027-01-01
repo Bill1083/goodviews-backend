@@ -2,7 +2,7 @@ from flask import Blueprint, jsonify, request
 
 from app import limiter
 from app.utils.auth import require_auth
-from app.services import cache
+from app.services import cache, watched
 from app.services.supabase_client import get_supabase
 from app.utils.errors import server_error
 
@@ -104,7 +104,7 @@ def friends_recent_activity():
     user = request.current_user
     supabase = get_supabase()
     from datetime import datetime, timedelta, timezone
-    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    since = datetime.now(timezone.utc) - timedelta(days=7)
 
     try:
         # Get friend IDs (exclude those who have hidden their recent activity)
@@ -129,15 +129,23 @@ def friends_recent_activity():
         # Get reviews in the last 7 days for these friends — excluding
         # onboarding "quick ratings" (a burst of several reviews created in
         # a couple of minutes isn't genuine "just watched this" activity).
-        reviews_result = (
-            supabase.table("reviews")
-            .select("id, user_id, movie_id, rating, review_text, rewatch_count, created_at, movies(id, title, poster_path, release_date)")
-            .in_("user_id", friend_ids)
-            .gte("created_at", since)
-            .eq("is_onboarding", False)
-            .order("created_at", desc=True)
-            .execute()
-        )
+        def recent_reviews(extra: str):
+            return (
+                supabase.table("reviews")
+                .select(f"id, user_id, movie_id, rating, review_text, rewatch_count, created_at{extra}, movies(id, title, poster_path, release_date)")
+                .in_("user_id", friend_ids)
+                .gte("created_at", since.isoformat())
+                .eq("is_onboarding", False)
+                .order("created_at", desc=True)
+                .execute()
+            )
+
+        try:
+            reviews_result = recent_reviews(", watched_on, watched_precision")
+        except Exception as exc:
+            if not watched.columns_missing(exc):
+                raise
+            reviews_result = recent_reviews("")  # sql/015 not applied yet
 
         # Group by friend, deduping each friend's list by movie — a stray
         # second review row for the same (friend, movie) (e.g. from a
@@ -147,6 +155,11 @@ def friends_recent_activity():
         # movie keeps the most recent one.
         by_friend: dict = {}
         for r in reviews_result.data:
+            # Catching up on a film seen years ago isn't recent activity either.
+            if watched.long_ago(r, since.date()):
+                continue
+            r.pop("watched_on", None)
+            r.pop("watched_precision", None)
             uid = r["user_id"]
             if uid not in by_friend:
                 by_friend[uid] = {

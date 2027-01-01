@@ -56,7 +56,7 @@ def client(monkeypatch):
     )
     monkeypatch.setattr(
         stats_controller.stats, "load_review_dates",
-        lambda user_id, sb: [datetime.fromisoformat(r["created_at"]) for r in _reviews()],
+        lambda user_id, sb, tz: [datetime.fromisoformat(r["created_at"]) for r in _reviews()],
     )
     # No Redis in tests: helpers are no-ops (see test_cache.py).
     monkeypatch.setattr(stats_controller, "cache_get", lambda key: None)
