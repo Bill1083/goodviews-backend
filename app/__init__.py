@@ -136,12 +136,12 @@ def create_app() -> Flask:
 
     @app.cli.command("monthly-banner")
     @click.option("--redo", is_flag=True, help="Replace this month's banner with a different film.")
-    @click.option("--use", "number", type=int, help="Swap in this month's joke number N (1-5). Free.")
-    @click.option("--try", "trial", is_flag=True, help="Show what it would make, and the cost, without changing the site.")
-    def monthly_banner_command(redo: bool, number: int | None, trial: bool):
-        """Make this month's landing page banner (needs ANTHROPIC_API_KEY).
-        Does nothing if the month already has one, so it's safe to schedule
-        for the first few days of every month."""
+    @click.option("--use", "number", type=int, help="Swap in joke number N from this month's list.")
+    @click.option("--ai", is_flag=True, help="Have AI write the joke. Costs about 2 cents; needs ANTHROPIC_API_KEY.")
+    @click.option("--try", "trial", is_flag=True, help="Show what it would make without changing the site.")
+    def monthly_banner_command(redo: bool, number: int | None, ai: bool, trial: bool):
+        """Change this month's landing page banner. Nobody has to run this: the
+        site makes its own each month."""
         from app.services import monthly_banner
         from app.services.supabase_client import get_supabase
 
@@ -150,16 +150,16 @@ def create_app() -> Flask:
             if number is not None:
                 row = monthly_banner.use(get_supabase(), number)
             else:
-                row, spend = monthly_banner.make(get_supabase(), redo=redo, save=not trial)
+                row, spend = monthly_banner.make(get_supabase(), ai=ai, redo=redo, save=not trial)
         except monthly_banner.BannerError as exc:
             raise click.ClickException(str(exc)) from exc
         if row is None:
             print("This month already has a banner. Use --redo for a different film, or --use N for another joke.")
             return
         print(f"{row['title']}\n  - {row['line_one']}\n  - {row['line_two']}")
-        for n, joke in enumerate(row["candidates"], 1):
+        for n, joke in enumerate(row["candidates"] or monthly_banner.JOKES, 1):
             print(f"  {n}. {joke['first']} / {joke['second']}")
-        if spend:
+        if ai and spend:
             print("\n".join([*spend.lines, f"Cost: ${spend.dollars:.4f}"]))
         if trial:
             print("Only a trial: the site hasn't changed.")

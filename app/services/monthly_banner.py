@@ -1,12 +1,16 @@
-"""The landing page's monthly banner: a still from a popular film, with a joke
-about that picture as its subtitle.
+"""The landing page's monthly banner: a still from a popular film, with a
+two-line joke as its subtitle.
 
-A cheap model looks at the still and writes five jokes; a stronger one looks at
-the same still and picks the best, tightening it if that helps, or turns all
-five down. That is two small calls a month, made by the `monthly-banner`
-command and never by a visitor's request: visitors only read the saved row.
+The jokes are the three in JOKES, taking turns month by month. They're about
+going to the films rather than about any one film, so they fit any picture.
+It looks after itself: the first visit of a month picks the film and saves the
+row, and everyone after that reads it.
 
-Only the still and the film's title are sent. Nothing about members is.
+AI can write jokes about the picture itself instead, but only when someone runs
+`monthly-banner --ai`; nothing here calls it otherwise, key or no key. A cheap
+model looks at the still and writes five jokes; a stronger one looks at the
+same still and picks the best, tightening it if that helps, or turns all five
+down. Only the still and the film's title are sent. Nothing about members is.
 """
 from __future__ import annotations
 
@@ -28,10 +32,21 @@ TABLE = "monthly_banners"
 CACHE_KEY = "banner:current"
 CACHE_TTL_SECONDS = 60 * 60
 
+JOKES = [
+    {"first": "You stayed for the credits.", "second": "I always stay for the credits."},
+    {"first": "Is that somebody's phone?", "second": "Row F. It's always row F."},
+    {"first": "Did you read the book?", "second": "I'm waiting for the film."},
+]
+# TMDB genres to leave alone: history, documentary and war films can be about
+# things nobody should be joking over.
+SKIP_GENRES = {36, 99, 10752}
+
+SHOWN = "month, movie_id, title, backdrop_path, line_one, line_two"
+
 # A film isn't used again while its old banner is kept. Old rows are dropped
 # well inside TMDB's 6-month limit on storing their data.
 KEEP_MONTHS = 5
-# Films to try in one run before giving up, so a bad day can't run up a bill.
+# Films the AI tries in one run before giving up, so a bad day can't run up a bill.
 MAX_FILMS = 2
 MAX_LINE_LENGTH = 48
 # Plenty for a model to read the picture, at about 450 tokens.
@@ -134,16 +149,17 @@ def _months_back(month: date, n: int) -> date:
 
 
 def current(supabase) -> dict | None:
-    """The newest banner up to this month, or None to use the site's own. A
-    month whose banner couldn't be made keeps showing the one before."""
+    """This month's banner, made now if this is the month's first visit. If it
+    can't be, the one before stays up; None means use the site's own."""
     cached = cache_get(CACHE_KEY)
     if cached:
         return cached
+    month = this_month()
     try:
         rows = (
             supabase.table(TABLE)
-            .select("month, movie_id, title, backdrop_path, line_one, line_two")
-            .lte("month", this_month().isoformat())
+            .select(SHOWN)
+            .lte("month", month.isoformat())
             .order("month", desc=True)
             .limit(1)
             .execute()
@@ -152,10 +168,28 @@ def current(supabase) -> dict | None:
     except Exception:  # sql/016 not applied yet, or the database is briefly away
         logger.warning("Monthly banner unavailable", exc_info=True)
         return None
-    if not rows:
+    banner = rows[0] if rows else None
+    if not banner or banner["month"] != month.isoformat():
+        banner = _start_month(supabase, month) or banner
+    # Cached even when it's last month's, so that if TMDB is down it's asked
+    # again in an hour and not by every visitor.
+    if banner:
+        cache_set(CACHE_KEY, banner, ttl=CACHE_TTL_SECONDS)
+    return banner
+
+
+def _start_month(supabase, month: date) -> dict | None:
+    try:
+        row = _with_our_joke(_popular_films(supabase), month)
+        if not row:
+            return None
+        # Two visitors can get here together: the first one's row stands.
+        supabase.table(TABLE).upsert(row, on_conflict="month", ignore_duplicates=True).execute()
+        _drop_old(supabase, month)
+        return _row(supabase, month, SHOWN)
+    except Exception:
+        logger.warning("Couldn't make the banner for %s", month, exc_info=True)
         return None
-    cache_set(CACHE_KEY, rows[0], ttl=CACHE_TTL_SECONDS)
-    return rows[0]
 
 
 # ─── Making one ──────────────────────────────────────────────────────────────
@@ -175,10 +209,31 @@ def _still(film: dict) -> str | None:
     return film.get("backdrop_path")
 
 
-def _popular_films(used: set[int]) -> list[dict]:
+def _popular_films(supabase) -> list[dict]:
+    """This week's trending films that haven't had a banner lately, most popular first."""
+    used = {r["movie_id"] for r in supabase.table(TABLE).select("movie_id").execute().data or []}
     films = tmdb.get_trending_movies(1).get("results") or []
-    fresh = [f for f in films if f["id"] not in used and f.get("title") and not f.get("adult")]
+    fresh = [
+        f for f in films
+        if f["id"] not in used and f.get("title") and not f.get("adult") and not SKIP_GENRES & set(f.get("genre_ids") or [])
+    ]
     return sorted(fresh, key=lambda f: f.get("popularity") or 0, reverse=True)
+
+
+def _banner(month: date, film: dict, path: str, first: str, second: str, candidates: list[dict]) -> dict:
+    return {
+        "month": month.isoformat(), "movie_id": film["id"], "title": film["title"], "backdrop_path": path,
+        "line_one": first, "line_two": second, "candidates": candidates,
+    }
+
+
+def _with_our_joke(films: list[dict], month: date) -> dict | None:
+    joke = JOKES[(month.month - 1) % len(JOKES)]
+    for film in films:
+        path = _still(film)
+        if path:
+            return _banner(month, film, path, joke["first"], joke["second"], [])
+    return None
 
 
 def _picture(path: str) -> dict:
@@ -250,26 +305,44 @@ def _client():
     return anthropic.Anthropic(api_key=key, timeout=120.0)
 
 
-def _row(supabase, month: date) -> dict | None:
-    rows = supabase.table(TABLE).select("*").eq("month", month.isoformat()).limit(1).execute().data
+def _row(supabase, month: date, columns: str = "*") -> dict | None:
+    rows = supabase.table(TABLE).select(columns).eq("month", month.isoformat()).limit(1).execute().data
     return rows[0] if rows else None
 
 
+def _drop_old(supabase, month: date) -> None:
+    supabase.table(TABLE).delete().lt("month", _months_back(month, KEEP_MONTHS).isoformat()).execute()
+
+
 def make(
-    supabase, *, redo: bool = False, save: bool = True, today: date | None = None, client=None,
+    supabase, *, ai: bool = False, redo: bool = False, save: bool = True, today: date | None = None, client=None,
 ) -> tuple[dict | None, Spend]:
     """Make this month's banner. Returns (None, no spend) when it already has
-    one, unless `redo`, which replaces it with a different film. With
-    save=False nothing is stored, and it doesn't matter that there's one."""
+    one, unless `redo`, which replaces it with a different film. An AI banner
+    also replaces one of ours, which has no candidates. With save=False nothing
+    is stored, and it doesn't matter that there's one."""
+    month, spend = this_month(today), Spend()
+    there = _row(supabase, month) if save and not redo else None
+    if there and (there["candidates"] or not ai):
+        return None, spend
+
+    if ai:
+        row = _with_ai(client or _client(), _popular_films(supabase), month, spend)
+    else:
+        row = _with_our_joke(_popular_films(supabase), month)
+        if not row:
+            raise BannerError("No popular film has a picture to use right now. The site keeps showing the last one.")
+    if save:
+        supabase.table(TABLE).upsert(row, on_conflict="month").execute()
+        _drop_old(supabase, month)
+        cache_delete(CACHE_KEY)
+    return row, spend
+
+
+def _with_ai(client, films: list[dict], month: date, spend: Spend) -> dict:
     import anthropic
 
-    month, spend = this_month(today), Spend()
-    if save and not redo and _row(supabase, month):
-        return None, spend
-    client = client or _client()
-
-    used = {r["movie_id"] for r in supabase.table(TABLE).select("movie_id").execute().data or []}
-    for film in _popular_films(used)[:MAX_FILMS]:
+    for film in films[:MAX_FILMS]:
         path = _still(film)
         if not path:
             continue
@@ -288,16 +361,7 @@ def make(
             continue
 
         joke, jokes = written
-        row = {
-            "month": month.isoformat(), "movie_id": film["id"], "title": film["title"], "backdrop_path": path,
-            "line_one": joke.first, "line_two": joke.second, "candidates": [j.model_dump() for j in jokes],
-        }
-        if not save:
-            return row, spend
-        supabase.table(TABLE).upsert(row, on_conflict="month").execute()
-        supabase.table(TABLE).delete().lt("month", _months_back(month, KEEP_MONTHS).isoformat()).execute()
-        cache_delete(CACHE_KEY)
-        return row, spend
+        return _banner(month, film, path, joke.first, joke.second, [j.model_dump() for j in jokes])
 
     raise BannerError(f"Nothing was good enough this time (spent ${spend.dollars:.3f}). The site keeps showing the last one.")
 
@@ -306,7 +370,9 @@ def use(supabase, number: int, *, today: date | None = None) -> dict:
     """Swap in one of this month's other jokes. Costs nothing."""
     month = this_month(today)
     row = _row(supabase, month)
-    jokes = (row or {}).get("candidates") or []
+    if not row:
+        raise BannerError("This month has no banner yet.")
+    jokes = row["candidates"] or JOKES
     if not 1 <= number <= len(jokes):
         raise BannerError(f"This month has {len(jokes)} jokes to choose from, so there's no number {number}.")
     lines = {"line_one": jokes[number - 1]["first"], "line_two": jokes[number - 1]["second"]}
