@@ -7,6 +7,7 @@ from app import limiter
 from app.utils.auth import require_auth
 from app.utils.sanitize import sanitize_str
 from app.utils.social import are_friends, load_friends_of, load_viewable_profile
+from app.services import accounts
 from app.services.supabase_client import get_supabase
 from app.services.movie_cache import GENRE_MAP
 from app.utils.errors import server_error
@@ -285,7 +286,7 @@ def delete_account():
     """Permanently delete the authenticated user's account and all associated data.
 
     The caller must confirm by supplying their username in the request body.
-    Deletion of auth.users cascades to profiles → all related tables (CASCADE).
+    The order things go in matters: see app/services/accounts.py.
     """
     user = request.current_user
     body = request.get_json(silent=True) or {}
@@ -299,7 +300,7 @@ def delete_account():
     try:
         profile_result = (
             supabase.table("profiles")
-            .select("username")
+            .select("*")
             .eq("id", str(user.id))
             .single()
             .execute()
@@ -311,23 +312,19 @@ def delete_account():
     if confirm_username != actual_username:
         return jsonify({"error": "Username does not match"}), 409
 
-    # Delete the auth user via the Admin REST API — all app data cascades via DB foreign keys
-    try:
-        supabase_url = current_app.config["SUPABASE_URL"]
+    def delete_login(user_id: str) -> None:
         service_key = current_app.config["SUPABASE_SERVICE_ROLE_KEY"]
-
         resp = http_requests.delete(
-            f"{supabase_url}/auth/v1/admin/users/{user.id}",
-            headers={
-                "apikey": service_key,
-                "Authorization": f"Bearer {service_key}",
-            },
+            f"{current_app.config['SUPABASE_URL']}/auth/v1/admin/users/{user_id}",
+            headers={"apikey": service_key, "Authorization": f"Bearer {service_key}"},
             timeout=10,
         )
         if resp.status_code not in (200, 204):
-            error_msg = resp.json().get("message", resp.text) if resp.text else "Unknown error"
-            return jsonify({"error": "Failed to delete account", "detail": error_msg}), 500
+            raise RuntimeError(f"Login not deleted ({resp.status_code}): {resp.text[:300]}")
+
+    try:
+        accounts.delete_account(supabase, profile_result.data, delete_login)
     except Exception as exc:
-        return server_error("Failed to delete account", exc, 500)
+        return server_error("We couldn't delete your account. Please try again.", exc, 500)
 
     return jsonify({"message": "Account deleted"}), 200
