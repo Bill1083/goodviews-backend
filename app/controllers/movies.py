@@ -7,7 +7,7 @@ from app.utils.auth import is_signed_in, require_auth
 from app.utils.sanitize import sanitize_text
 from app.utils.social import filter_friend_ids, filter_owned_group_ids
 from app.services import community, public_films, tmdb
-from app.services import movie_cache
+from app.services import monthly_banner, movie_cache
 from app.services import daily_picks, recommendations, streaming_picks, streaming_worlds
 from app.services.cache import cache_get, cache_set
 from app.services.supabase_client import get_supabase
@@ -58,6 +58,14 @@ def trending():
         return jsonify(data)
     except Exception as exc:
         return server_error("Failed to fetch trending movies", exc, 502)
+
+
+@movies_bp.get("/monthly-banner")
+@limiter.limit("60 per minute")
+def get_monthly_banner():
+    """The landing page's film still and its joke. Null means the site shows
+    the one built into it."""
+    return jsonify({"banner": monthly_banner.current(get_supabase())})
 
 
 @movies_bp.get("/top-rated")
