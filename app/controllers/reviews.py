@@ -9,12 +9,50 @@ from app.utils.auth import require_auth
 from app.utils.sanitize import sanitize_text
 from app.utils.social import filter_friend_ids, filter_owned_group_ids, send_recommendations
 from app.services.supabase_client import get_supabase
-from app.services import cache, daily_picks, movie_cache
+from app.services import cache, daily_picks, movie_cache, watched
 from app.utils.errors import server_error
+from app.utils.tz import parse_tz
 
 logger = logging.getLogger(__name__)
 
 reviews_bp = Blueprint("reviews", __name__)
+
+
+def _read_watched(body: dict):
+    """(watched fields or None, the member's timezone, error response or None)."""
+    tz = parse_tz(request.args.get("tz"))
+    if tz is None:
+        return None, None, (jsonify({"error": "Invalid tz"}), 400)
+    try:
+        return watched.parse(body, datetime.now(tz).date()), tz, None
+    except ValueError as exc:
+        return None, tz, (jsonify({"error": str(exc)}), 400)
+
+
+def _watched_columns(fields: dict | None, tz, review: dict | None) -> dict:
+    """The watch-date columns to write on `review` (None for a new one)."""
+    if fields is None:
+        return {}
+    today = datetime.now(tz).date()
+    logged_on = today
+    if review and review.get("created_at"):
+        logged_on = datetime.fromisoformat(review["created_at"].replace("Z", "+00:00")).astimezone(tz).date()
+    current = watched.parse_day((review or {}).get("wrapped_on"))
+    return watched.to_columns(fields, logged_on=logged_on, current=current, today=today)
+
+
+def _write_review(write, payload: dict):
+    """Run `write(payload)`. If sql/015 isn't applied, save everything but the
+    watch date rather than lose the rating. When the date is all there is to
+    save, the error stands: the member has to know it didn't take."""
+    try:
+        return write(payload)
+    except Exception as exc:
+        rest = {k: v for k, v in payload.items() if k not in watched.WATCHED_COLUMNS}
+        if not rest or len(rest) == len(payload) or not watched.columns_missing(exc):
+            raise
+        logger.error("reviews table is missing the sql/015 columns - apply the migration. Saving without the watch date.")
+        return write(rest)
 
 
 def _enrich_movies(movies: list[dict], supabase) -> list[dict]:
@@ -84,6 +122,10 @@ def create_review():
     if rating is None or not (1 <= float(rating) <= 5):
         return jsonify({"error": "Rating must be between 1 and 5"}), 400
 
+    watched_fields, tz, problem = _read_watched(body)
+    if problem:
+        return problem
+
     # Lightweight fallback stub, used only if the authoritative TMDB-backed
     # fetch below fails (e.g. TMDB unreachable) — keeps review creation from
     # hard-failing just because TMDB is down.
@@ -151,7 +193,7 @@ def create_review():
         if not review_payload["is_onboarding"]:
             existing_result = (
                 supabase.table("reviews")
-                .select("id")
+                .select("*")
                 .eq("user_id", str(user.id))
                 .eq("movie_id", movie_id)
                 .eq("is_onboarding", False)
@@ -167,17 +209,19 @@ def create_review():
                 "review_text": review_payload["review_text"],
                 "category_id": review_payload["category_id"],
                 "category_ids": review_payload["category_ids"],
+                **_watched_columns(watched_fields, tz, existing_review),
             }
-            result = (
-                supabase.table("reviews")
-                .update(update_payload)
-                .eq("id", existing_review["id"])
-                .execute()
+            result = _write_review(
+                lambda payload: supabase.table("reviews").update(payload).eq("id", existing_review["id"]).execute(),
+                update_payload,
             )
             review = result.data[0] if result.data else existing_review
             status_code = 200
         else:
-            result = supabase.table("reviews").insert(review_payload).execute()
+            result = _write_review(
+                lambda payload: supabase.table("reviews").insert(payload).execute(),
+                {**review_payload, **_watched_columns(watched_fields, tz, None)},
+            )
             review = result.data[0]
             status_code = 201
 
@@ -248,7 +292,7 @@ def create_review():
 
 @reviews_bp.put("/<review_id>")
 @require_auth
-@limiter.limit("30 per hour")
+@limiter.limit("60 per hour")
 def update_review(review_id: str):
     user = request.current_user
     body = request.get_json(silent=True)
@@ -260,7 +304,7 @@ def update_review(review_id: str):
     # Verify ownership
     existing_result = (
         supabase.table("reviews")
-        .select("id, user_id, movie_id")
+        .select("*")
         .eq("id", review_id)
         .eq("user_id", str(user.id))
         .execute()
@@ -283,7 +327,13 @@ def update_review(review_id: str):
     if "category_id" in body:
         update_data["category_id"] = body.get("category_id") or None
 
+    watched_fields, tz, problem = _read_watched(body)
+    if problem:
+        return problem
+
     try:
+        update_data.update(_watched_columns(watched_fields, tz, existing))
+
         if "category_ids" in body:
             raw_cids = body.get("category_ids") or []
             if isinstance(raw_cids, list):
@@ -292,12 +342,15 @@ def update_review(review_id: str):
                 update_data["category_id"] = update_data["category_ids"][0] if update_data["category_ids"] else None
 
         if update_data:
-            result = (
-                supabase.table("reviews")
-                .update(update_data)
-                .eq("id", review_id)
-                .eq("user_id", str(user.id))
-                .execute()
+            result = _write_review(
+                lambda payload: (
+                    supabase.table("reviews")
+                    .update(payload)
+                    .eq("id", review_id)
+                    .eq("user_id", str(user.id))
+                    .execute()
+                ),
+                update_data,
             )
             review = result.data[0] if result.data else existing
         else:

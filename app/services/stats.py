@@ -24,20 +24,23 @@ import logging
 import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone, tzinfo
+from datetime import date, datetime, time, timezone, tzinfo
 from typing import Any
 
+from app.services import watched
 from app.services.movie_cache import GENRE_MAP
 from app.services.pg import IN_CHUNK, chunked, paginate
 
 logger = logging.getLogger(__name__)
 
 REVIEW_SELECT = (
-    "id, movie_id, rating, review_text, rewatch_count, category_ids, is_onboarding, created_at, "
+    "id, movie_id, rating, review_text, rewatch_count, category_ids, is_onboarding, created_at, wrapped_on, "
     "movies(id, title, poster_path, backdrop_path, release_date, runtime, genre_ids, vote_average, "
     "vote_count, popularity, original_language, production_countries, budget, revenue, "
     "collection_id, collection_name, tagline, directors, top_cast)"
 )
+# Without the watch dates, until sql/015 is applied.
+PRE_WATCHED_REVIEW_SELECT = REVIEW_SELECT.replace("wrapped_on, ", "")
 # Pre-sql/008 column set. If the migration hasn't been applied yet the stats
 # still work (minus people/extras) instead of the profile page erroring.
 LEGACY_REVIEW_SELECT = (
@@ -81,6 +84,7 @@ class FilmRow:
     category_ids: list[str]
     is_onboarding: bool
     created_at: datetime  # aware, UTC
+    wrapped_on: date | None  # see app/services/watched.py
     title: str
     poster_path: str | None
     backdrop_path: str | None
@@ -100,6 +104,11 @@ class FilmRow:
     directors: list[dict] | None
     top_cast: list[dict] | None
     words: int
+
+    def moment(self, tz: tzinfo) -> datetime:
+        """When this film happened in a Wrapped, in local time: the day it was
+        watched if the member said, otherwise when it was logged."""
+        return _moment(self.created_at, self.wrapped_on, tz)
 
     @property
     def has_extras(self) -> bool:
@@ -133,7 +142,13 @@ def _load_reviews(user_id: str, supabase) -> list[dict]:
         )
 
     try:
-        return paginate(query(REVIEW_SELECT))
+        try:
+            return paginate(query(REVIEW_SELECT))
+        except Exception as exc:
+            if not watched.columns_missing(exc):
+                raise
+            logger.error("reviews table is missing the sql/015 columns - apply the migration. Loading without watch dates.")
+            return paginate(query(PRE_WATCHED_REVIEW_SELECT))
     except Exception as exc:
         # PostgREST rejects a select naming a column that doesn't exist yet
         # (42703 / "does not exist") — sql/008 not applied. Degrade rather
@@ -212,19 +227,27 @@ def load_taste_data(user_id: str, supabase, *, include_social: bool = True) -> T
     )
 
 
-def load_review_dates(user_id: str, supabase) -> list[datetime]:
-    """One timestamp per film (the newest organic review of it) — enough to
+def load_review_dates(user_id: str, supabase, tz: tzinfo) -> list[datetime]:
+    """One moment per film (the newest organic review of it) — enough to
     say which years have a Wrapped and how many films each holds, without
     loading any film data. Deduplicated the same way film_rows() is, so the
     hub card and the Wrapped itself agree on the count."""
-    rows = paginate(
-        lambda: supabase.table("reviews")
-        .select("movie_id, created_at")
-        .eq("user_id", user_id)
-        .eq("is_onboarding", False)
-        .order("created_at", desc=True)
-        .order("id")
-    )
+    def query(columns: str):
+        return lambda: (
+            supabase.table("reviews")
+            .select(columns)
+            .eq("user_id", user_id)
+            .eq("is_onboarding", False)
+            .order("created_at", desc=True)
+            .order("id")
+        )
+
+    try:
+        rows = paginate(query("movie_id, created_at, wrapped_on"))
+    except Exception as exc:
+        if not watched.columns_missing(exc):
+            raise
+        rows = paginate(query("movie_id, created_at"))  # sql/015 not applied yet
     seen: set[int] = set()
     dates: list[datetime] = []
     for r in rows:  # newest first, so the first sighting of a movie wins
@@ -233,7 +256,7 @@ def load_review_dates(user_id: str, supabase) -> list[datetime]:
         if movie_id is None or dt is None or movie_id in seen:
             continue
         seen.add(movie_id)
-        dates.append(dt)
+        dates.append(_moment(dt, watched.parse_day(r.get("wrapped_on")), tz))
     return dates
 
 
@@ -249,6 +272,13 @@ def _parse_dt(value: Any) -> datetime | None:
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
     return ts.astimezone(timezone.utc)
+
+
+def _moment(created_at: datetime, wrapped_on: date | None, tz: tzinfo) -> datetime:
+    logged = created_at.astimezone(tz)
+    if wrapped_on is None or wrapped_on == logged.date():
+        return logged
+    return datetime.combine(wrapped_on, time(12), tzinfo=tz)
 
 
 def _as_int(value: Any) -> int | None:
@@ -310,6 +340,7 @@ def film_rows(raw_reviews: list[dict]) -> list[FilmRow]:
             category_ids=[str(c) for c in (raw.get("category_ids") or []) if c],
             is_onboarding=bool(raw.get("is_onboarding")),
             created_at=created_at,
+            wrapped_on=watched.parse_day(raw.get("wrapped_on")),
             title=movie.get("title") or "Untitled",
             poster_path=movie.get("poster_path"),
             backdrop_path=movie.get("backdrop_path"),
@@ -971,9 +1002,10 @@ def wrapped_years(review_dates: list[datetime], tz: tzinfo) -> list[int]:
 
 def compute_wrapped(data: TasteData, year: int, *, now: datetime, tz: tzinfo, min_films: int = 5) -> dict:
     """The year's story: an ordered list of slides, a persona and a summary.
-    Only organic reviews logged during `year` (local time) count."""
+    Only organic reviews of films watched during `year` (local time) count;
+    one with no watch date was watched when it was logged."""
     all_films = film_rows(data.reviews)
-    films = [f for f in all_films if not f.is_onboarding and f.created_at.astimezone(tz).year == year]
+    films = [f for f in all_films if not f.is_onboarding and f.moment(tz).year == year]
     generated_at = _iso(now.astimezone(timezone.utc))
     tz_name = getattr(tz, "key", None) or str(tz)
 
@@ -981,8 +1013,8 @@ def compute_wrapped(data: TasteData, year: int, *, now: datetime, tz: tzinfo, mi
         return {"status": "not_enough", "year": year, "films": len(films), "min_films": min_films,
                 "generated_at": generated_at, "tz": tz_name}
 
-    by_date = sorted(films, key=lambda f: f.created_at)
-    local_times = [f.created_at.astimezone(tz) for f in films]
+    by_date = sorted(films, key=lambda f: f.moment(tz))
+    moments = [f.moment(tz) for f in films]
     minutes = sum(f.runtime for f in films if f.runtime)
     genres = _genre_table(films)
     people = _people(films)
@@ -999,7 +1031,7 @@ def compute_wrapped(data: TasteData, year: int, *, now: datetime, tz: tzinfo, mi
     add("intro", {
         "films": len(films),
         "first_film": _film_ref(by_date[0]),
-        "first_rated_at": _iso(by_date[0].created_at),
+        "first_rated_at": _iso(by_date[0].moment(tz)),
         "poster_wall": poster_wall,
     })
 
@@ -1024,12 +1056,12 @@ def compute_wrapped(data: TasteData, year: int, *, now: datetime, tz: tzinfo, mi
         })
 
     # months
-    month_counts = Counter(t.month for t in local_times)
+    month_counts = Counter(t.month for t in moments)
     month_list = [{"month": m, "count": month_counts.get(m, 0)} for m in range(1, 13)]
     elapsed = [m for m in month_list if year < now_local.year or m["month"] <= now_local.month]
     busiest = max(elapsed, key=lambda m: (m["count"], -m["month"]))
     quietest = min(elapsed, key=lambda m: (m["count"], m["month"])) if len(elapsed) >= 2 else None
-    _, longest_streak = _streaks([t.date() for t in local_times], now_local.date())
+    _, longest_streak = _streaks([t.date() for t in moments], now_local.date())
     add("months", {
         "months": month_list,
         "busiest": busiest,
@@ -1151,7 +1183,7 @@ def compute_wrapped(data: TasteData, year: int, *, now: datetime, tz: tzinfo, mi
 
     # persona
     with_year = [f for f in films if f.year]
-    night = sum(1 for t in local_times if t.hour in NIGHT_HOURS)
+    night = sum(1 for f in films if f.created_at.astimezone(tz).hour in NIGHT_HOURS)
     franchise_counts = Counter(f.collection_id for f in films if f.collection_id is not None)
     metrics = {
         "films": len(films),

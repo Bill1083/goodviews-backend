@@ -136,7 +136,7 @@ def wrapped_availability():
     now = _now()
 
     try:
-        dates = stats.load_review_dates(str(user.id), get_supabase())
+        dates = stats.load_review_dates(str(user.id), get_supabase(), tz)
     except Exception as exc:
         return server_error("Failed to load Wrapped availability", exc, 500)
 
