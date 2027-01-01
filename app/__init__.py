@@ -1,5 +1,7 @@
+import gzip
+
 import click
-from flask import Flask, request
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -8,6 +10,10 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from app.config import Config
 
 limiter = Limiter(key_func=get_remote_address)
+
+# Below this, compressing saves less than it costs.
+COMPRESS_MIN_BYTES = 1024
+COMPRESSIBLE = ("application/json", "application/xml", "text/xml")
 
 
 def create_app() -> Flask:
@@ -35,6 +41,10 @@ def create_app() -> Flask:
         app,
         resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}},
         allow_headers=["Authorization", "Content-Type", "X-Trusted-Device-Token"],
+        # How long a browser may remember the preflight's answer. Without it,
+        # nearly every call is two round trips instead of one. Two hours is the
+        # most Chrome allows; Safari caps it at ten minutes.
+        max_age=7200,
     )
 
     # Rate limiter — backed by Redis when available
@@ -70,6 +80,28 @@ def create_app() -> Flask:
     app.register_blueprint(onboarding_bp, url_prefix="/api/onboarding")
     app.register_blueprint(stats_bp, url_prefix="/api/stats")
     app.register_blueprint(sitemap_bp, url_prefix="/api/sitemap")
+
+    from app.utils.auth import SignInCheckUnavailable
+
+    @app.errorhandler(SignInCheckUnavailable)
+    def sign_in_check_unavailable(exc):
+        app.logger.error("Couldn't reach the sign-in service: %s", exc.__cause__)
+        return jsonify({"error": "We couldn't check your sign-in just now. Please try again."}), 503
+
+    @app.after_request
+    def compress(response):
+        # nginx only compresses HTML unless told otherwise, so JSON went out
+        # at full size.
+        if response.mimetype not in COMPRESSIBLE or response.direct_passthrough or response.is_streamed:
+            return response
+        response.vary.add("Accept-Encoding")
+        if "Content-Encoding" in response.headers or not request.accept_encodings["gzip"]:
+            return response
+        body = response.get_data()
+        if len(body) >= COMPRESS_MIN_BYTES:
+            response.set_data(gzip.compress(body, compresslevel=5))
+            response.headers["Content-Encoding"] = "gzip"
+        return response
 
     @app.after_request
     def security_headers(response):

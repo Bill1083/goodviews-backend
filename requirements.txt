@@ -9,3 +9,8 @@ bleach==6.1.0
 redis==5.0.7
 tzdata==2026.4
 anthropic==2.25.0
+# What supabase 2.5.1 installs anyway, held still because
+# app/services/supabase_client.py replaces their connections.
+gotrue==2.12.4
+postgrest==0.16.11
+httpx==0.27.2

@@ -43,6 +43,10 @@ STATS_COLUMNS = (
 
 TOP_CAST_LIMIT = 10
 
+# The one country the site shows streaming services for (REGION in the
+# client's MovieDetailModal.tsx, and in streaming_picks.py).
+WATCH_REGION = "AU"
+
 
 def _segment_ttls() -> dict[str, timedelta]:
     cfg = current_app.config
@@ -172,6 +176,31 @@ def _to_response(row: dict) -> dict[str, Any]:
         # DB column -> TMDB's literal slash key, for frontend compatibility
         # (client/src/types/index.ts: MovieDetails['watch/providers']).
         "watch/providers": row.get("watch_providers"),
+    }
+
+
+_CLIENT_CAST_FIELDS = ("id", "name", "character", "order", "profile_path")
+_CLIENT_CREW_FIELDS = ("id", "name", "job", "profile_path")
+
+
+def for_client(movie: dict) -> dict:
+    """A film's details, cut down to what the website shows. TMDB's own answer
+    runs to 180 KB for a big film, nearly all of it crew who are never listed,
+    trailers the site doesn't play and where to watch in 120 other countries.
+    Code on this side that needs the rest reads get_movie directly."""
+    credits = movie.get("credits") or {}
+    providers = (movie.get("watch/providers") or {}).get("results") or {}
+    return {
+        **{k: v for k, v in movie.items() if k != "videos"},
+        "credits": {
+            "cast": [{f: c.get(f) for f in _CLIENT_CAST_FIELDS} for c in credits.get("cast") or []],
+            "crew": [
+                {f: c.get(f) for f in _CLIENT_CREW_FIELDS}
+                for c in credits.get("crew") or []
+                if c.get("job") == "Director"
+            ],
+        },
+        "watch/providers": {"results": {WATCH_REGION: providers[WATCH_REGION]} if WATCH_REGION in providers else {}},
     }
 
 

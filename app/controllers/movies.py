@@ -229,7 +229,7 @@ def details(movie_id: int):
         if not is_signed_in() and not public_films.is_public(get_supabase(), movie_id):
             return _login_required()
         data = movie_cache.get_movie(movie_id)
-        return jsonify(data)
+        return jsonify(movie_cache.for_client(data))
     except Exception as exc:
         return server_error("Failed to fetch movie details", exc, 502)
 
@@ -289,7 +289,7 @@ def refresh_movie(movie_id: int):
     overwrites the stored record with fresh TMDB data."""
     try:
         data = movie_cache.force_refresh_movie(movie_id)
-        return jsonify(data)
+        return jsonify(movie_cache.for_client(data))
     except Exception as exc:
         return server_error("Failed to refresh movie", exc, 502)
 

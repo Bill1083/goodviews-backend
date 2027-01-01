@@ -3,6 +3,7 @@ import json
 from functools import wraps
 
 from flask import request, jsonify
+from gotrue.errors import AuthApiError, AuthRetryableError
 
 from app.services.supabase_client import get_supabase
 from app.services.trusted_devices import verify_trusted_device
@@ -32,9 +33,22 @@ def _is_trusted_device(user_id: str) -> bool:
     return bool(raw_token) and verify_trusted_device(user_id, raw_token)
 
 
+class SignInCheckUnavailable(Exception):
+    """The sign-in service didn't answer, so nobody knows if the token is good."""
+
+
 def _validate_token(token: str):
+    """The token's user, or None if the sign-in service rejects it. Not being
+    able to ask is a different answer: reporting that as a bad token told
+    signed-in members their session had expired."""
     try:
         user_response = get_supabase().auth.get_user(token)
+    except AuthRetryableError as exc:
+        raise SignInCheckUnavailable from exc
+    except AuthApiError as exc:
+        if exc.status >= 500 or exc.status == 429:
+            raise SignInCheckUnavailable from exc
+        return None
     except Exception:
         return None
     return user_response.user if user_response else None
